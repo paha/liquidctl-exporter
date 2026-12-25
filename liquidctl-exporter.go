@@ -30,12 +30,30 @@ var (
 	defaultLiquidCMD = "/usr/local/bin/liquidctl"
 )
 
+// deviceAddress accepts the address as a string or a number, because
+// liquidctl reports numeric addresses for some devices.
+type deviceAddress string
+
+func (a *deviceAddress) UnmarshalJSON(data []byte) error {
+	var s string
+	if err := json.Unmarshal(data, &s); err == nil {
+		*a = deviceAddress(s)
+		return nil
+	}
+	var n json.Number
+	if err := json.Unmarshal(data, &n); err == nil {
+		*a = deviceAddress(n.String())
+		return nil
+	}
+	return fmt.Errorf("address must be a string or a number, got %s", string(data))
+}
+
 // liquidctl statistic object as of v1.6.x.
 type liquidctlStatistic struct {
-	Bus         string   `json:"bus"`
-	Address     string   `json:"address"`
-	Description string   `json:"description"`
-	Status      []status `json:"status"`
+	Bus         string        `json:"bus"`
+	Address     deviceAddress `json:"address"`
+	Description string        `json:"description"`
+	Status      []status      `json:"status"`
 }
 
 // liquidctl status.
@@ -61,7 +79,12 @@ func init() {
 	log.Infof("liquidctl configured path, %s", path)
 
 	// Register metrics available for each liquidctl device
-	for _, d := range liquidctl_stats() {
+	stats, err := liquidctl_stats()
+	if err != nil {
+		log.Warnf("Could not read liquidctl status: %v", err)
+		return
+	}
+	for _, d := range stats {
 		dname := deviceName(d.Address)
 		devices[dname] = map[string]*prometheus.GaugeVec{}
 		for _, m := range d.Status {
@@ -115,7 +138,11 @@ func main() {
 
 	// collection loop, without Desc/Collector pathern
 	for {
-		for _, d := range liquidctl_stats() {
+		stats, err := liquidctl_stats()
+		if err != nil {
+			log.Fatal(err)
+		}
+		for _, d := range stats {
 			dname := deviceName(d.Address)
 			for _, m := range d.Status {
 				name := metricName(m.Key, dname)
@@ -132,20 +159,20 @@ func main() {
 	}
 }
 
-func liquidctl_stats() []liquidctlStatistic {
+func liquidctl_stats() ([]liquidctlStatistic, error) {
 	cmd := exec.Command(path, "status", "--json")
 	var out bytes.Buffer
 	cmd.Stdout = &out
 	if err := cmd.Run(); err != nil {
-		log.Fatal(err)
+		return nil, err
 	}
 
 	var stats []liquidctlStatistic
-	if err := json.Unmarshal([]byte(out.String()), &stats); err != nil {
-		log.Fatal(err)
+	if err := json.Unmarshal(out.Bytes(), &stats); err != nil {
+		return nil, err
 	}
 
-	return stats
+	return stats, nil
 }
 
 func metricName(n, device string) string {
@@ -161,6 +188,10 @@ func metricName(n, device string) string {
 }
 
 // returns Unix device as an identifier/name of a liquidctl managed device
-func deviceName(n string) string {
-	return strings.Split(n, "/dev/")[1]
+func deviceName(n deviceAddress) string {
+	s := string(n)
+	if i := strings.Index(s, "/dev/"); i >= 0 {
+		return s[i+len("/dev/"):]
+	}
+	return s
 }
